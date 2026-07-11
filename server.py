@@ -139,6 +139,67 @@ def get_conversation_messages(
 
 
 @mcp.tool()
+def send_attachment(
+    conversation_id: int,
+    base64_content: str,
+    filename: str = "arquivo.pdf",
+    mime_type: str = "application/pdf",
+    content: str = "",
+    account_id: Optional[str] = None,
+) -> dict:
+    """Send a file attachment (PDF, image etc) in a conversation, base64-encoded.
+    Use this for boletos/faturas — text alone can't deliver a scannable PDF/QR.
+    content: optional text caption to send alongside the attachment."""
+    import base64
+    import uuid
+
+    config = get_config()
+    if not config["base_url"] or not config["user_token"]:
+        return {"error": "Missing CHATWOOT_BASE_URL or CHATWOOT_USER_TOKEN"}
+
+    try:
+        file_bytes = base64.b64decode(base64_content)
+    except Exception as e:
+        return {"error": f"invalid base64_content: {e}"}
+
+    boundary = f"----openclawBoundary{uuid.uuid4().hex}"
+    parts = []
+
+    def add_field(name: str, value: str):
+        parts.append(f"--{boundary}\r\n".encode())
+        parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        parts.append(f"{value}\r\n".encode())
+
+    add_field("message_type", "outgoing")
+    add_field("private", "false")
+    if content:
+        add_field("content", content)
+    parts.append(f"--{boundary}\r\n".encode())
+    parts.append(f'Content-Disposition: form-data; name="attachments[]"; filename="{filename}"\r\n'.encode())
+    parts.append(f"Content-Type: {mime_type}\r\n\r\n".encode())
+    parts.append(file_bytes)
+    parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+
+    body = b"".join(parts)
+    url = f"{config['base_url']}/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages"
+    headers = {
+        "api_access_token": config["user_token"],
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    req = Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode()
+            return json.loads(raw) if raw else {"status": "ok"}
+    except HTTPError as e:
+        error_body = e.read().decode() if e.fp else ""
+        return {"error": f"HTTP {e.code}", "detail": error_body}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
 def send_message(
     conversation_id: int,
     content: str,

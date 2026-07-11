@@ -199,6 +199,114 @@ def send_attachment(
         return {"error": str(e)}
 
 
+def _send_attachment_bytes(conversation_id, file_bytes, filename, mime_type, content, account_id=None):
+    """Mesma lógica de send_attachment, mas recebendo bytes já decodificados —
+    usado internamente por enviar_boleto_anexo pra nunca precisar que o modelo
+    reproduza um base64 longo como argumento (LLMs corrompem strings longas assim,
+    causando 'invalid base64_content: Incorrect padding' — bug real visto em produção
+    em 2026-07-11)."""
+    import uuid
+
+    config = get_config()
+    boundary = f"----openclawBoundary{uuid.uuid4().hex}"
+    parts = []
+
+    def add_field(name: str, value: str):
+        parts.append(f"--{boundary}\r\n".encode())
+        parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        parts.append(f"{value}\r\n".encode())
+
+    add_field("message_type", "outgoing")
+    add_field("private", "false")
+    if content:
+        add_field("content", content)
+    parts.append(f"--{boundary}\r\n".encode())
+    parts.append(f'Content-Disposition: form-data; name="attachments[]"; filename="{filename}"\r\n'.encode())
+    parts.append(f"Content-Type: {mime_type}\r\n\r\n".encode())
+    parts.append(file_bytes)
+    parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+
+    body = b"".join(parts)
+    url = f"{config['base_url']}/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages"
+    headers = {
+        "api_access_token": config["user_token"],
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    req = Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode()
+            return json.loads(raw) if raw else {"status": "ok"}
+    except HTTPError as e:
+        error_body = e.read().decode() if e.fp else ""
+        return {"error": f"HTTP {e.code}", "detail": error_body}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _ixc_get_config():
+    return {
+        "base_url": os.environ.get("IXC_API_URL", "").rstrip("/"),
+        "user": os.environ.get("IXC_API_USER", ""),
+        "token": os.environ.get("IXC_API_TOKEN", ""),
+    }
+
+
+@mcp.tool()
+def enviar_boleto_anexo(
+    id_titulo: str,
+    conversation_id: int,
+    content: str = "",
+    account_id: Optional[str] = None,
+) -> dict:
+    """Busca o boleto (PDF/QR) no IXC e já envia como anexo na conversa, tudo no
+    servidor — nunca peça o base64 como argumento separado (send_attachment com
+    base64_content montado por você quebra em boletos grandes: o modelo corrompe
+    strings base64 longas ao reproduzi-las, gerando 'Incorrect padding'). Use esta
+    tool sempre que for mandar boleto/fatura em PDF pro cliente."""
+    import base64
+
+    ixc_config = _ixc_get_config()
+    if not ixc_config["base_url"] or not ixc_config["user"] or not ixc_config["token"]:
+        return {"error": "IXC_API_URL / IXC_API_USER / IXC_API_TOKEN não configurados"}
+
+    auth = base64.b64encode(f"{ixc_config['user']}:{ixc_config['token']}".encode()).decode()
+    params = {
+        "boletos": id_titulo, "juro": "N", "multa": "N",
+        "atualiza_boleto": "N", "tipo_boleto": "arquivo", "base64": "S",
+    }
+    ixc_req = Request(
+        f"{ixc_config['base_url']}/get_boleto",
+        data=json.dumps(params).encode(),
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(ixc_req, timeout=30) as resp:
+            raw = resp.read()
+    except HTTPError as e:
+        return {"error": f"IXC HTTP {e.code}", "detail": e.read().decode(errors='replace')}
+    except Exception as e:
+        return {"error": f"falha ao consultar boleto no IXC: {e}"}
+
+    try:
+        already_b64 = base64.b64decode(raw, validate=True)
+        if already_b64[:5] == b"%PDF-":
+            file_bytes = already_b64
+        else:
+            raise ValueError("não é PDF")
+    except Exception:
+        file_bytes = raw if raw[:5] == b"%PDF-" else base64.b64decode(raw)
+
+    if file_bytes[:5] != b"%PDF-":
+        return {"error": "IXC não retornou um PDF válido pra este título"}
+
+    return _send_attachment_bytes(
+        conversation_id, file_bytes, f"boleto_{id_titulo}.pdf", "application/pdf", content, account_id,
+    )
+
+
 @mcp.tool()
 def send_message(
     conversation_id: int,

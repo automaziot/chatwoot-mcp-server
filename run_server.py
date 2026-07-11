@@ -19,6 +19,7 @@ ALLOWED_TOOLS = {
     "list_custom_attributes",
     "assign_conversation",
     "send_attachment",
+    "enviar_boleto_anexo",
 }
 
 

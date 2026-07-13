@@ -329,17 +329,36 @@ def update_conversation(
     status: Optional[str] = None,
     assignee_id: Optional[int] = None,
     label: Optional[str] = None,
+    remove_label: Optional[str] = None,
     account_id: Optional[str] = None,
 ) -> dict:
-    """Update conversation — change status (open/resolved/pending/snoozed), assign agent, or add label."""
+    """Update conversation — change status (open/resolved/pending/snoozed), assign agent, and/or
+    add/remove ONE label. Labels are merged safely (reads current labels first, then writes the
+    full set back via Chatwoot's dedicated labels endpoint) — this never wipes out other labels
+    already on the conversation, unlike a raw PATCH with a single-element labels array."""
+    aid = acct(account_id)
     data = {}
     if status:
         data["status"] = status
     if assignee_id is not None:
         data["assignee_id"] = assignee_id
-    if label:
-        data["labels"] = [label]
-    return api_request("PATCH", f"/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}", data=data)
+    result = {}
+    if data:
+        result["conversation"] = api_request(
+            "PATCH", f"/api/v1/accounts/{aid}/conversations/{conversation_id}", data=data
+        )
+    if label or remove_label:
+        current = api_request("GET", f"/api/v1/accounts/{aid}/conversations/{conversation_id}/labels")
+        labels = set(current.get("payload", [])) if isinstance(current, dict) else set()
+        if label:
+            labels.add(label)
+        if remove_label:
+            labels.discard(remove_label)
+        result["labels"] = api_request(
+            "POST", f"/api/v1/accounts/{aid}/conversations/{conversation_id}/labels",
+            data={"labels": sorted(labels)},
+        )
+    return result or {"status": "no-op"}
 
 
 @mcp.tool()

@@ -21,6 +21,8 @@ ALLOWED_TOOLS = {
     "send_attachment",
     "enviar_boleto_anexo",
     "filter_conversations",
+    "list_teams",
+    "add_private_note",
 }
 
 

@@ -333,24 +333,38 @@ def update_conversation(
     conversation_id: int,
     status: Optional[str] = None,
     assignee_id: Optional[int] = None,
+    priority: Optional[str] = None,
     label: Optional[str] = None,
     remove_label: Optional[str] = None,
+    custom_attributes: Optional[dict] = None,
     account_id: Optional[str] = None,
 ) -> dict:
-    """Update conversation — change status (open/resolved/pending/snoozed), assign agent, and/or
-    add/remove ONE label. Labels are merged safely (reads current labels first, then writes the
-    full set back via Chatwoot's dedicated labels endpoint) — this never wipes out other labels
-    already on the conversation, unlike a raw PATCH with a single-element labels array."""
+    """Update conversation — change status (open/resolved/pending/snoozed), assign agent, set
+    priority (urgent/high/medium/low/nil), add/remove ONE label, and/or merge conversation-level
+    custom_attributes. Labels are merged safely (reads current labels first, then writes the full
+    set back via Chatwoot's dedicated labels endpoint) — this never wipes out other labels already
+    on the conversation, unlike a raw PATCH with a single-element labels array. custom_attributes
+    is shallow-merged with whatever is already set (existing keys not passed here are preserved)."""
     aid = acct(account_id)
     data = {}
     if status:
         data["status"] = status
     if assignee_id is not None:
         data["assignee_id"] = assignee_id
+    if priority:
+        data["priority"] = priority
     result = {}
     if data:
         result["conversation"] = api_request(
             "PATCH", f"/api/v1/accounts/{aid}/conversations/{conversation_id}", data=data
+        )
+    if custom_attributes:
+        conv = api_request("GET", f"/api/v1/accounts/{aid}/conversations/{conversation_id}")
+        current = (conv.get("custom_attributes") or {}) if isinstance(conv, dict) else {}
+        merged = {**current, **custom_attributes}
+        result["custom_attributes"] = api_request(
+            "POST", f"/api/v1/accounts/{aid}/conversations/{conversation_id}/custom_attributes",
+            data={"custom_attributes": merged},
         )
     if label or remove_label:
         current = api_request("GET", f"/api/v1/accounts/{aid}/conversations/{conversation_id}/labels")
@@ -369,12 +383,31 @@ def update_conversation(
 @mcp.tool()
 def assign_conversation(
     conversation_id: int,
-    assignee_id: int,
+    assignee_id: Optional[int] = None,
+    team_id: Optional[int] = None,
     account_id: Optional[str] = None,
 ) -> dict:
-    """Assign a conversation to an agent."""
-    return api_request("POST", f"/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/assignments", data={
-        "assignee_id": assignee_id,
+    """Assign a conversation to an agent (assignee_id) and/or route it to a team/queue (team_id) —
+    e.g. team_id 8 = "retenção" on this account. Use `list_teams` to look up team ids/names if
+    unsure. Pass at least one of assignee_id/team_id."""
+    data = {}
+    if assignee_id is not None:
+        data["assignee_id"] = assignee_id
+    if team_id is not None:
+        data["team_id"] = team_id
+    return api_request("POST", f"/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/assignments", data=data)
+
+
+@mcp.tool()
+def add_private_note(conversation_id: int, content: str, account_id: Optional[str] = None) -> dict:
+    """Add an internal/private note to a conversation — NOT visible to the customer, only to
+    human agents. Use this for handoff context (e.g. summarizing a retention conversation before
+    transferring to a human) instead of `send_message`, which is reserved for customer-facing
+    batch flows outside normal interactive chat."""
+    return api_request("POST", f"/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages", data={
+        "content": content,
+        "message_type": "outgoing",
+        "private": True,
     })
 
 

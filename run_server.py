@@ -23,6 +23,7 @@ ALLOWED_TOOLS = {
     "filter_conversations",
     "list_teams",
     "add_private_note",
+    "mover_pipeline",
 }
 
 

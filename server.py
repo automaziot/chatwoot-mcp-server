@@ -411,6 +411,72 @@ def add_private_note(conversation_id: int, content: str, account_id: Optional[st
     })
 
 
+_URGENCIA_PARA_PRIORITY = {"critica": "urgent", "alta": "high", "media": "medium", "baixa": "low"}
+
+# Pipelines reais do plugin CRM (chat.branorai.com/swagger/pipeline-api.json),
+# confirmados via GET /pipelines em 2026-07-13 -- não confiar em versões antigas.
+# 13 Vendas B2C (71 Lead, 72 Contato, 73 Demonstracao, 74 Proposta, 75 Venda
+#    Pagamento, 107 Agendamento, 108 Pesquisa, 109 Finalizado)
+# 16 Suporte Técnico (87 Início, 88 Diagnóstico, 89 Suporte externo,
+#    90 Pesquisa na Finalização, 110 Pesquisa com 8 dias, 91 Resolvido)
+# 17 Financeiro (92 Primeiro Contato, 93 2ª Via, 94 Desbloqueio, 95 Negociação, 96 Finalizado)
+# 18 Cancelamento (97 Triagem, 98 Entendendo o Problema, 99 Teste Técnico, 100 Retidos, 101 Perdidos)
+# 19 Mudança de Endereço (102 Triagem, 103 Confirmação, 104 Pagamento, 105 Instalação, 106 Finalizado)
+
+
+@mcp.tool()
+def mover_pipeline(
+    conversation_id: int, pipeline_id: int, pipeline_stage_id: int,
+    title: str = "", urgencia: str = "media", account_id: Optional[str] = None,
+) -> dict:
+    """AÇÃO REAL: move (ou cria, se ainda não existir) o deal do CRM ligado a esta
+    conversa pro pipeline/stage certo. Um deal por conversa por pipeline — reusa
+    se já existir, nunca cria duplicado.
+
+    🚨 Isso é o mecanismo real que "aplicar tag jornada-X" nos fluxos do prompt
+    depende — sem chamar esta tool de verdade, o deal nunca é criado/movido,
+    mesmo que a conversa esteja com a label certa. Chame sempre que um fluxo
+    disser "mover pipeline pro stage Y".
+
+    urgencia: critica|alta|media|baixa — vira priority urgent/high/medium/low no deal.
+    """
+    if not conversation_id or not pipeline_id or not pipeline_stage_id:
+        return {"error": "conversation_id, pipeline_id e pipeline_stage_id são obrigatórios"}
+    acc = acct(account_id)
+    priority = _URGENCIA_PARA_PRIORITY.get(urgencia, "medium")
+
+    existing = api_request(
+        "GET", f"/api/v1/accounts/{acc}/deals",
+        params={"conversation_id": conversation_id, "pipeline_id": pipeline_id},
+    )
+    if isinstance(existing, dict) and "error" in existing:
+        return existing
+    deals = existing.get("data", []) if isinstance(existing, dict) else []
+    if deals:
+        deal_id = deals[0]["id"]
+        moved = api_request("PATCH", f"/api/v1/accounts/{acc}/deals/{deal_id}/move", data={
+            "pipeline_stage_id": pipeline_stage_id,
+        })
+        return {"deal_id": deal_id, "criado_agora": False, "resultado": moved}
+
+    conv = api_request("GET", f"/api/v1/accounts/{acc}/conversations/{conversation_id}")
+    if isinstance(conv, dict) and "error" in conv:
+        return conv
+    contact_id = (conv.get("meta") or {}).get("sender", {}).get("id") if isinstance(conv, dict) else None
+
+    created = api_request("POST", f"/api/v1/accounts/{acc}/deals", data={
+        "deal": {
+            "title": title or f"Conversa {conversation_id}",
+            "pipeline_id": pipeline_id,
+            "pipeline_stage_id": pipeline_stage_id,
+            "conversation_id": int(conversation_id),
+            "contact_id": contact_id,
+            "priority": priority,
+        }
+    })
+    return {"criado_agora": True, "resultado": created}
+
+
 # ============================================================================
 # Contacts
 # ============================================================================

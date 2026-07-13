@@ -20,6 +20,7 @@ ALLOWED_TOOLS = {
     "assign_conversation",
     "send_attachment",
     "enviar_boleto_anexo",
+    "filter_conversations",
 }
 
 

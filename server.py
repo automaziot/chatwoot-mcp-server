@@ -26,6 +26,14 @@ def get_config() -> dict[str, str]:
     return {
         "base_url": os.environ.get("CHATWOOT_BASE_URL", "").rstrip("/"),
         "user_token": os.environ.get("CHATWOOT_USER_TOKEN", ""),
+        # Usado só pra mensagens REAIS pro cliente (send_attachment/enviar_boleto_anexo)
+        # -- nunca o user_token pra isso: mensagem enviada com token de usuário aparece
+        # no Chatwoot como se um humano (Thiago) tivesse digitado, e o OpenClaw pausa a
+        # Mimi por `pauseMinutes` toda vez que detecta uma mensagem de agente humano
+        # (lógica de handoff) -- bug real encontrado ao vivo 2026-07-13: cada boleto
+        # enviado por `enviar_boleto_anexo` estava se autossilenciando por 5 minutos,
+        # a Mimi ficava muda bem na hora que o cliente respondia "me manda o pix".
+        "agentbot_token": os.environ.get("CHATWOOT_AGENTBOT_TOKEN", ""),
         "default_account_id": os.environ.get("CHATWOOT_DEFAULT_ACCOUNT_ID", "2"),
     }
 
@@ -154,8 +162,8 @@ def send_attachment(
     import uuid
 
     config = get_config()
-    if not config["base_url"] or not config["user_token"]:
-        return {"error": "Missing CHATWOOT_BASE_URL or CHATWOOT_USER_TOKEN"}
+    if not config["base_url"] or not config["agentbot_token"]:
+        return {"error": "Missing CHATWOOT_BASE_URL or CHATWOOT_AGENTBOT_TOKEN"}
 
     try:
         file_bytes = base64.b64decode(base64_content)
@@ -184,7 +192,8 @@ def send_attachment(
     body = b"".join(parts)
     url = f"{config['base_url']}/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages"
     headers = {
-        "api_access_token": config["user_token"],
+        # agentbot_token, não user_token -- ver comentário em get_config().
+        "api_access_token": config["agentbot_token"],
         "Content-Type": f"multipart/form-data; boundary={boundary}",
     }
     req = Request(url, data=body, headers=headers, method="POST")
@@ -230,7 +239,8 @@ def _send_attachment_bytes(conversation_id, file_bytes, filename, mime_type, con
     body = b"".join(parts)
     url = f"{config['base_url']}/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages"
     headers = {
-        "api_access_token": config["user_token"],
+        # agentbot_token, não user_token -- ver comentário em get_config().
+        "api_access_token": config["agentbot_token"],
         "Content-Type": f"multipart/form-data; boundary={boundary}",
     }
     req = Request(url, data=body, headers=headers, method="POST")

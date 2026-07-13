@@ -315,7 +315,12 @@ def send_message(
     private: bool = False,
     account_id: Optional[str] = None,
 ) -> dict:
-    """Send a message in a conversation. message_type: outgoing/incoming. private=True for internal notes."""
+    """Send a message in a conversation. message_type: outgoing/incoming. private=True for internal notes.
+
+    🚨 NUNCA chame isso durante atendimento normal/interativo — sua resposta de texto já é
+    entregue automaticamente pro cliente, chamar isso duplica a mensagem. Só use em fluxos batch
+    sem conversa "atual" (ex: sweep de lembrete de pagamento), onde você precisa mandar mensagem
+    pra uma conversa diferente da que originou o turno."""
     return api_request("POST", f"/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages", data={
         "content": content,
         "message_type": message_type,

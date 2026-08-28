@@ -13,6 +13,7 @@ from typing import Any, Optional
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from urllib.error import HTTPError
+import re
 
 from mcp.server.fastmcp import FastMCP
 
@@ -22,7 +23,28 @@ mcp = FastMCP("chatwoot", json_response=True)
 # Configuration
 # ============================================================================
 
-def get_config() -> dict[str, str]:
+def get_config(account_id: Optional[str] = None) -> dict[str, str]:
+    """Resolve Chatwoot credentials.
+
+    T.I CONNECT runs two Chatwoot instances during migration:
+    - old: chat.branorai.com, account 21
+    - new/Astra: chat.ticonnecte.com.br, account 1
+
+    Critical fix 2026-07-16: conversation IDs overlap across instances. If the
+    tool receives account_id=1, it must use ASTRA_* credentials/base URL instead
+    of trying /accounts/1 on the old Chatwoot (which produced 401 and caused Mimi
+    to fall back/mix customer records).
+    """
+    aid = str(account_id or os.environ.get("CHATWOOT_DEFAULT_ACCOUNT_ID", "2"))
+    astra_account = os.environ.get("ASTRA_CHATWOOT_ACCOUNT_ID", "1")
+    if aid == str(astra_account) and os.environ.get("ASTRA_CHATWOOT_BASE_URL"):
+        return {
+            "base_url": os.environ.get("ASTRA_CHATWOOT_BASE_URL", "").rstrip("/"),
+            "user_token": os.environ.get("ASTRA_CHATWOOT_USER_TOKEN", ""),
+            # Usado só pra mensagens REAIS pro cliente (send_attachment/enviar_boleto_anexo)
+            "agentbot_token": os.environ.get("ASTRA_CHATWOOT_AGENTBOT_TOKEN", ""),
+            "default_account_id": astra_account,
+        }
     return {
         "base_url": os.environ.get("CHATWOOT_BASE_URL", "").rstrip("/"),
         "user_token": os.environ.get("CHATWOOT_USER_TOKEN", ""),
@@ -38,6 +60,11 @@ def get_config() -> dict[str, str]:
     }
 
 
+def account_id_from_path(path: str) -> Optional[str]:
+    match = re.search(r"/api/v[12]/accounts/([^/]+)", path)
+    return match.group(1) if match else None
+
+
 def api_request(
     method: str,
     path: str,
@@ -45,7 +72,7 @@ def api_request(
     params: Optional[dict] = None,
 ) -> Any:
     """Make an authenticated request to Chatwoot API."""
-    config = get_config()
+    config = get_config(account_id_from_path(path))
     if not config["base_url"] or not config["user_token"]:
         return {"error": "Missing CHATWOOT_BASE_URL or CHATWOOT_USER_TOKEN"}
 
@@ -161,7 +188,8 @@ def send_attachment(
     import base64
     import uuid
 
-    config = get_config()
+    aid = acct(account_id)
+    config = get_config(aid)
     if not config["base_url"] or not config["agentbot_token"]:
         return {"error": "Missing CHATWOOT_BASE_URL or CHATWOOT_AGENTBOT_TOKEN"}
 
@@ -190,7 +218,7 @@ def send_attachment(
     parts.append(f"--{boundary}--\r\n".encode())
 
     body = b"".join(parts)
-    url = f"{config['base_url']}/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages"
+    url = f"{config['base_url']}/api/v1/accounts/{aid}/conversations/{conversation_id}/messages"
     headers = {
         # agentbot_token, não user_token -- ver comentário em get_config().
         "api_access_token": config["agentbot_token"],
@@ -216,7 +244,8 @@ def _send_attachment_bytes(conversation_id, file_bytes, filename, mime_type, con
     em 2026-07-11)."""
     import uuid
 
-    config = get_config()
+    aid = acct(account_id)
+    config = get_config(aid)
     boundary = f"----openclawBoundary{uuid.uuid4().hex}"
     parts = []
 
@@ -237,7 +266,7 @@ def _send_attachment_bytes(conversation_id, file_bytes, filename, mime_type, con
     parts.append(f"--{boundary}--\r\n".encode())
 
     body = b"".join(parts)
-    url = f"{config['base_url']}/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/messages"
+    url = f"{config['base_url']}/api/v1/accounts/{aid}/conversations/{conversation_id}/messages"
     headers = {
         # agentbot_token, não user_token -- ver comentário em get_config().
         "api_access_token": config["agentbot_token"],
@@ -357,13 +386,30 @@ def update_conversation(
     is shallow-merged with whatever is already set (existing keys not passed here are preserved)."""
     aid = acct(account_id)
     data = {}
-    if status:
-        data["status"] = status
     if assignee_id is not None:
         data["assignee_id"] = assignee_id
     if priority:
         data["priority"] = priority
+
+    handoff_labels = {"ia-escalar-humano", "atendimento-humano", "mimi-nao-responder"}
+    handoff_requested = bool(
+        assignee_id is not None
+        or (label in handoff_labels if label else False)
+        or (custom_attributes or {}).get("ia_pausada") is True
+        or (custom_attributes or {}).get("mimi_nao_responder") is True
+    )
+    # Safety rail for Mimi: conversation handed to a human must be visible in the
+    # human queue. Pending is only for bot-owned 360dialog/template follow-ups.
+    if handoff_requested and status not in {"resolved", "snoozed"}:
+        status = "open"
+
     result = {}
+    if status:
+        # Chatwoot/AstraChat returns 200 for PATCH /conversations with status but does not
+        # actually change the conversation status. The reliable endpoint is toggle_status.
+        result["status"] = api_request(
+            "POST", f"/api/v1/accounts/{aid}/conversations/{conversation_id}/toggle_status", data={"status": status}
+        )
     if data:
         result["conversation"] = api_request(
             "PATCH", f"/api/v1/accounts/{aid}/conversations/{conversation_id}", data=data
@@ -405,7 +451,13 @@ def assign_conversation(
         data["assignee_id"] = assignee_id
     if team_id is not None:
         data["team_id"] = team_id
-    return api_request("POST", f"/api/v1/accounts/{acct(account_id)}/conversations/{conversation_id}/assignments", data=data)
+    aid = acct(account_id)
+    result = api_request("POST", f"/api/v1/accounts/{aid}/conversations/{conversation_id}/assignments", data=data)
+    # Assignment is handoff. Keep it open for the human queue, never pending.
+    opened = api_request(
+        "POST", f"/api/v1/accounts/{aid}/conversations/{conversation_id}/toggle_status", data={"status": "open"}
+    )
+    return {"assignment": result, "status": opened}
 
 
 @mcp.tool()
